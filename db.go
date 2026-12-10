@@ -714,7 +714,13 @@ func (db *DB) loadIndexFromWAL() error {
 			// if the record is a normal record and the batch id is 0,
 			// it means that the record is involved in the merge operation.
 			// so put the record into index directly.
-			db.index.Put(record.Key, position)
+			//
+			// a merge can only drop expired records, never resurrect them, and a
+			// database reopen must not bring expired values back either. Skip records
+			// that have already expired at open time so they never re-enter the index.
+			if !record.IsExpired(now) {
+				db.index.Put(record.Key, position)
+			}
 		} else {
 			// expired records should not be indexed
 			if record.IsExpired(now) {

@@ -43,6 +43,12 @@ type Batch struct {
 	rollbacked       bool // whether the batch has been rollbacked
 	batchId          *snowflake.Node
 	buffers          []*bytebufferpool.ByteBuffer
+	// readTime is the consistent snapshot time of the batch.
+	// It is frozen when the batch is created (the read generation starts),
+	// so all expiry decisions and remaining-TTL calculations inside the same
+	// batch observe the same view of the world. A later batch gets its own
+	// readTime and therefore its own expiry view.
+	readTime time.Time
 }
 
 // NewBatch creates a new Batch instance.
@@ -61,6 +67,9 @@ func (db *DB) NewBatch(options BatchOptions) *Batch {
 		batch.batchId = node
 	}
 	batch.lock()
+	// freeze the snapshot time right after the generation lock is acquired,
+	// so every read in this batch shares one consistent expiry view.
+	batch.readTime = time.Now()
 	return batch
 }
 
@@ -84,6 +93,9 @@ func (b *Batch) init(rdonly, sync bool, db *DB) {
 	b.options.Sync = sync
 	b.db = db
 	b.lock()
+	// freeze the snapshot time when the read generation starts;
+	// the pooled batch is single-threaded for its whole lifetime.
+	b.readTime = time.Now()
 }
 
 func (b *Batch) reset() {
@@ -174,6 +186,12 @@ func (b *Batch) PutWithTTL(key, value []byte, ttl time.Duration) error {
 }
 
 // Get retrieves the value associated with a given key from the batch.
+//
+// Expiry is evaluated against the batch's frozen readTime, so a key that is
+// visible when the batch is created stays visible for the whole batch, even if
+// its TTL elapses in the meantime. Read operations never mutate the global
+// index; expired entries are cleaned up by DeleteExpiredKeys, merge or startup
+// loading instead.
 func (b *Batch) Get(key []byte) ([]byte, error) {
 	if len(key) == 0 {
 		return nil, ErrKeyIsEmpty
@@ -182,7 +200,7 @@ func (b *Batch) Get(key []byte) ([]byte, error) {
 		return nil, ErrDBClosed
 	}
 
-	now := time.Now().UnixNano()
+	now := b.readTime.UnixNano()
 	// get from pendingWrites
 	b.mu.RLock()
 	record := b.lookupPendingWrites(key)
@@ -212,7 +230,9 @@ func (b *Batch) Get(key []byte) ([]byte, error) {
 		panic("Deleted data cannot exist in the index")
 	}
 	if record.IsExpired(now) {
-		b.db.index.Delete(record.Key)
+		// do not delete the index entry here: another read generation that
+		// started earlier may still legitimately observe this value, and a
+		// read must never change globally visible state.
 		return nil, ErrKeyNotFound
 	}
 	return record.Value, nil
@@ -253,6 +273,8 @@ func (b *Batch) Delete(key []byte) error {
 }
 
 // Exist checks if the key exists in the database.
+// Expiry is evaluated against the batch's frozen readTime, and the global
+// index is never modified by this read.
 func (b *Batch) Exist(key []byte) (bool, error) {
 	if len(key) == 0 {
 		return false, ErrKeyIsEmpty
@@ -261,7 +283,7 @@ func (b *Batch) Exist(key []byte) (bool, error) {
 		return false, ErrDBClosed
 	}
 
-	now := time.Now().UnixNano()
+	now := b.readTime.UnixNano()
 	// check if the key exists in pendingWrites
 	b.mu.RLock()
 	record := b.lookupPendingWrites(key)
@@ -285,7 +307,6 @@ func (b *Batch) Exist(key []byte) (bool, error) {
 
 	record = decodeLogRecord(chunk)
 	if record.Type == LogRecordDeleted || record.IsExpired(now) {
-		b.db.index.Delete(record.Key)
 		return false, nil
 	}
 	return true, nil
@@ -311,7 +332,7 @@ func (b *Batch) Expire(key []byte, ttl time.Duration) error {
 	// if the key exists in pendingWrites, update the expiry time directly
 	if record != nil {
 		// return key not found if the record is deleted or expired
-		if record.Type == LogRecordDeleted || record.IsExpired(time.Now().UnixNano()) {
+		if record.Type == LogRecordDeleted || record.IsExpired(b.readTime.UnixNano()) {
 			return ErrKeyNotFound
 		}
 		record.Expire = time.Now().Add(ttl).UnixNano()
@@ -327,23 +348,27 @@ func (b *Batch) Expire(key []byte, ttl time.Duration) error {
 		return err
 	}
 
-	now := time.Now()
 	record = decodeLogRecord(chunk)
-	// if the record is deleted or expired, we can assume that the key does not exist,
-	// and delete the key from the index
-	if record.Type == LogRecordDeleted || record.IsExpired(now.UnixNano()) {
-		b.db.index.Delete(key)
+	// if the record is deleted or expired, we can assume that the key does not exist.
+	// expiry is evaluated against the batch's frozen readTime so the decision is
+	// consistent with every other read in this batch.
+	if record.Type == LogRecordDeleted || record.IsExpired(b.readTime.UnixNano()) {
 		return ErrKeyNotFound
 	}
 	// now we get the value from wal, update the expiry time
 	// and rewrite the record to pendingWrites
-	record.Expire = now.Add(ttl).UnixNano()
+	record.Expire = time.Now().Add(ttl).UnixNano()
 	b.appendPendingWrites(key, record)
 
 	return nil
 }
 
 // TTL returns the ttl of the key.
+//
+// The remaining duration is computed from the batch's frozen readTime, so
+// repeated TTL calls inside one read generation return the same value instead
+// of counting down, and each later generation computes from its own start time.
+// It returns -1 if the key has no expiration time.
 func (b *Batch) TTL(key []byte) (time.Duration, error) {
 	if len(key) == 0 {
 		return -1, ErrKeyIsEmpty
@@ -352,9 +377,9 @@ func (b *Batch) TTL(key []byte) (time.Duration, error) {
 		return -1, ErrDBClosed
 	}
 
-	now := time.Now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	now := b.readTime
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 
 	record := b.lookupPendingWrites(key)
 	if record != nil {
@@ -385,7 +410,8 @@ func (b *Batch) TTL(key []byte) (time.Duration, error) {
 		return -1, ErrKeyNotFound
 	}
 	if record.IsExpired(now.UnixNano()) {
-		b.db.index.Delete(key)
+		// a read must not mutate the global index; an older read generation may
+		// still need this entry, and cleanup happens outside the read path.
 		return -1, ErrKeyNotFound
 	}
 
@@ -415,7 +441,7 @@ func (b *Batch) Persist(key []byte) error {
 	// if the key exists in pendingWrites, update the expiry time directly
 	record := b.lookupPendingWrites(key)
 	if record != nil {
-		if record.Type == LogRecordDeleted && record.IsExpired(time.Now().UnixNano()) {
+		if record.Type == LogRecordDeleted || record.IsExpired(b.readTime.UnixNano()) {
 			return ErrKeyNotFound
 		}
 		record.Expire = 0
@@ -433,10 +459,9 @@ func (b *Batch) Persist(key []byte) error {
 	}
 
 	record = decodeLogRecord(chunk)
-	now := time.Now().UnixNano()
-	// check if the record is deleted or expired
-	if record.Type == LogRecordDeleted || record.IsExpired(now) {
-		b.db.index.Delete(record.Key)
+	// check if the record is deleted or expired against the frozen readTime,
+	// so the decision is consistent with the rest of the read generation.
+	if record.Type == LogRecordDeleted || record.IsExpired(b.readTime.UnixNano()) {
 		return ErrKeyNotFound
 	}
 	// if the expiration time is 0, it means that the key has no expiration time,
