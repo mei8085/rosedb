@@ -1,3 +1,10 @@
+# Unreleased
+## 🚀 New Features
+* add `DB.EstimateMerge` to estimate the benefit of a merge per log segment:
+  the reclaimable and retained record bytes of every segment, the shared merge
+  boundary, and the log bytes appended after the estimate started, reported
+  separately from the segment framing overhead.
+
 # Release 2.4.0(2025-02-21)
 ## 🚀 New Features
 Thans to @XiXi-2024 

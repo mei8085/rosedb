@@ -39,6 +39,21 @@ func main() {
 		_ = db.Delete(utils.GetTestKey(i))
 	}
 
+	// estimate the benefit of the merge before running it:
+	// how many record bytes can be reclaimed per log segment, and how many
+	// have to be retained.
+	estimate, err := db.EstimateMerge()
+	if err != nil {
+		panic(err)
+	}
+	for _, segment := range estimate.Segments {
+		println("segment", segment.SegmentID,
+			"reclaim bytes:", segment.ReclaimableBytes,
+			"retain bytes:", segment.RetainedBytes)
+	}
+	println("total reclaim bytes:", estimate.ReclaimableBytes,
+		"total retain bytes:", estimate.RetainedBytes)
+
 	// then merge the data files
 	// all the invalid data will be removed, and the valid data will be merged into the new data files.
 	_ = db.Merge(true)

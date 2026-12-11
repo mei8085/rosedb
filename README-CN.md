@@ -154,6 +154,31 @@ func main() {
 	// 提交批处理
 	_ = batch.Commit()
 ```
+### 预估压实收益
+
+少量键被反复覆盖时，日志的增长速度会远快于有效数据。`EstimateMerge` 在整理之前
+按日志段报告：本次整理能回收多少记录字节、必须保留多少记录字节。
+
+```go
+	estimate, err := db.EstimateMerge()
+	if err != nil {
+		panic(err)
+	}
+	for _, segment := range estimate.Segments {
+		println(segment.SegmentID, segment.ReclaimableBytes, segment.RetainedBytes)
+	}
+	println(estimate.ReclaimableBytes, estimate.RetainedBytes, estimate.OverheadBytes)
+
+	// 现在执行整理，保留的记录与上面的预估一致
+	_ = db.Merge(true)
+```
+
+预估覆盖的分段范围与此刻开始的整理边界相同，使用与整理相同的保留规则（只保留每个键最新
+且未过期的记录），段封装开销单独列出，因此
+`SegmentSize == ReclaimableBytes + RetainedBytes + OverheadBytes`。预估开始后追加的
+日志单独计入 `AppendedBytes` 和 `AppendedSegments`。预估是只读的：不会轮转活跃段，
+也不会在整个统计期间阻塞其他写者。
+
 完整代码可查看 [examples 示例代码](https://github.com/rosedblabs/rosedb/tree/main/examples)。
 
 ## 社区

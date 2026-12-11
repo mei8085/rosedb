@@ -157,6 +157,35 @@ func main() {
 	_ = batch.Commit()
 ```
 
+### Estimate the benefit of a merge
+
+Repeatedly overwriting a small key set grows the log much faster than the live
+data. `EstimateMerge` reports, per log segment, how many record bytes a merge
+would reclaim and how many it would have to retain, before anything is
+rewritten:
+
+```go
+estimate, err := db.EstimateMerge()
+if err != nil {
+	panic(err)
+}
+for _, segment := range estimate.Segments {
+	println(segment.SegmentID, segment.ReclaimableBytes, segment.RetainedBytes)
+}
+println(estimate.ReclaimableBytes, estimate.RetainedBytes, estimate.OverheadBytes)
+
+// a merge running now would keep exactly the estimated records
+_ = db.Merge(true)
+```
+
+The estimate covers the same segments a merge started at that moment would
+process, uses the same retention rule (only the latest, unexpired record of a
+key is kept), and reports the segment framing overhead separately, so
+`SegmentSize == ReclaimableBytes + RetainedBytes + OverheadBytes`. Logs appended
+after the estimate starts are reported separately in `AppendedBytes` and
+`AppendedSegments`. Computing the estimate is read-only: it neither rotates the
+active segment nor blocks other writers for the duration of the scan.
+
 see the [examples](https://github.com/rosedblabs/rosedb/tree/main/examples) for more details.
 
 ## Community
